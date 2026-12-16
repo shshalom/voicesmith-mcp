@@ -42,7 +42,14 @@ from shared import (
     get_logger,
 )
 from config import load_config, save_config, get_config_path, AppConfig
-from session_registry import register_session, rename_session, unregister_session
+from session_registry import (
+    claim_pending_session_id,
+    find_host,
+    register_session,
+    rename_session,
+    unregister_session,
+    update_session_id,
+)
 from voice_floor import VoiceFloor, FloorBusyError, get_default_floor
 from server_state import read_state, update_state, clamp_volume, is_globally_muted
 from tts.media_duck import duck, unduck, is_bluetooth_output
@@ -1822,11 +1829,19 @@ def main():
         preferred_voice = _config.tts.default_voice
 
     # Register session for multi-session coordination
+    host = find_host(os.getpid())
     _session_info = register_session(
         preferred_name=preferred_name,
         preferred_voice=preferred_voice,
         base_port=_config.http_port,
+        host=host,
     )
+    try:
+        pending = claim_pending_session_id(host)
+        if pending:
+            _session_info.update(update_session_id(os.getpid(), pending) or {})
+    except Exception as e:
+        logger.warning(f"Could not claim a pending session id: {e}")
 
     # Attach this session to its T3 Code thread (injected by the harness
     # into every MCP server process it spawns). Lets hardware companions

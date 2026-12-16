@@ -233,6 +233,7 @@ def register_session(
     preferred_voice: str,
     base_port: int = DEFAULT_HTTP_PORT,
     tmux_session: Optional[str] = None,
+    host: Optional[str] = None,
 ) -> dict:
     """Register this server as an active session.
 
@@ -289,6 +290,7 @@ def register_session(
             "session_id": None,  # Set later by SessionStart hook
             "tmux_session": tmux_session,
             "started_at": datetime.now(timezone.utc).isoformat(),
+            "host": host,
         }
         sessions.append(session)
         _write_sessions(path, sessions)
@@ -492,3 +494,79 @@ def get_active_sessions() -> list[dict]:
             return alive
     except OSError:
         return []
+
+
+_LAUNCHER_MARKER = "VoiceSmithMCP.app/Contents/MacOS/VoiceSmithMCP"
+
+
+def _ps_field(pid: int, field: str) -> str:
+    try:
+        out = subprocess.run(["ps", "-o", f"{field}=", "-p", str(pid)],
+                             capture_output=True, text=True, timeout=2)
+        return out.stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def find_host(pid: int,
+              parent_of=lambda p: int(_ps_field(p, "ppid") or 0),
+              command_of=lambda p: _ps_field(p, "command"),
+              start_of=lambda p: _ps_field(p, "lstart")) -> Optional[str]:
+    """Identify the client process that owns this server, as "pid@start-time"."""
+    host = parent_of(pid)
+    if host > 1 and _LAUNCHER_MARKER in command_of(host):
+        host = parent_of(host)
+    if host <= 1:
+        return None
+    # The start time tells a reused pid apart from the original client.
+    return f"{host}@{start_of(host)}"
+
+
+def _run_dir() -> Path:
+    path = _sessions_path().parent / "run"
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return path
+
+
+PENDING_NOTE_MAX_AGE_S = 600
+
+
+def _pending_sessions_path() -> Path:
+    return _run_dir() / "pending-sessions.json"
+
+
+def claim_pending_session_id(host: Optional[str]) -> Optional[str]:
+    """Take the session ID that this server's client hook left before the server registered."""
+    client = str(host or "").split("@", 1)[0]
+    if not client.isdigit():
+        return None
+    client = int(client)
+    path = _pending_sessions_path()
+    if not path.exists():
+        return None
+    with open(path, "r+") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        try:
+            notes = json.loads(f.read() or "[]")
+        except json.JSONDecodeError:
+            notes = []
+        if not isinstance(notes, list):
+            notes = []
+        now = time.time()
+        notes = [
+            n for n in notes
+            if isinstance(n, dict)
+            and isinstance(n.get("at"), (int, float))
+            and isinstance(n.get("ancestors"), list)
+            and now - n["at"] <= PENDING_NOTE_MAX_AGE_S
+        ]
+        mine = [n for n in notes if client in n["ancestors"]]
+        claimed = None
+        if mine:
+            newest = max(mine, key=lambda n: n["at"])
+            claimed = newest.get("session_id") or None
+            notes = [n for n in notes if n is not newest]
+        f.seek(0)
+        f.truncate()
+        json.dump(notes, f)
+    return claimed
